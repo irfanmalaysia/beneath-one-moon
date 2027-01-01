@@ -1,0 +1,110 @@
+rules_version = '2';
+// Beneath One Moon: who may read and write what.
+// Paste all of this in Firebase console > Firestore Database > Rules, then press Publish.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function mine(uid) { return signedIn() && request.auth.uid == uid; }
+    function garden(gid) { return get(/databases/$(database)/documents/gardens/$(gid)).data; }
+    function member(gid) { return signedIn() && request.auth.uid in garden(gid).members; }
+    function writtenByMe() { return request.resource.data.by == request.auth.uid; }
+    function wasMine() { return resource.data.by == request.auth.uid; }
+    function changed() { return request.resource.data.diff(resource.data).affectedKeys(); }
+    function short(v, max) { return v is string && v.size() > 0 && v.size() <= max; }
+    // a sealed letter opens at its time, by the server's clock
+    function opened(letter) { return letter.open == null || request.time >= letter.open; }
+    function goodLetter(d) {
+      return d.keys().hasOnly(['by', 'box', 'date', 'open', 'openDate', 'share', 'seen'])
+        && d.box is int && d.box >= 0 && d.box <= 3 && (d.open == null || d.open is timestamp);
+    }
+    function goodBody(d) {
+      return d.keys().hasOnly(['title', 'body']) && d.title is string && d.title.size() <= 80 && short(d.body, 20000);
+    }
+
+    // private to one person: settings, daily deeds, private letters
+    match /users/{uid} {
+      allow get, create, update: if mine(uid);
+      match /days/{day} {
+        allow read, create, update, delete: if mine(uid);
+      }
+      match /letters/{id} {
+        allow read, delete: if mine(uid);
+        allow create: if mine(uid) && writtenByMe() && goodLetter(request.resource.data);
+        match /body/{part} {
+          allow get: if mine(uid) && opened(get(/databases/$(database)/documents/users/$(uid)/letters/$(id)).data);
+          allow create: if mine(uid) && goodBody(request.resource.data);
+          allow delete: if mine(uid);
+        }
+      }
+    }
+
+    // shared by the two people in one garden
+    match /gardens/{gid} {
+      function goodGarden(d) {
+        return d.keys().hasOnly(['members', 'names', 'light', 'char', 'since', 'joinedWith'])
+          && short(d.names.a, 24) && short(d.names.b, 24) && d.names.keys().hasOnly(['a', 'b'])
+          && d.light.a is int && d.light.b is int && d.char is int;
+      }
+      function invite() { return get(/databases/$(database)/documents/invites/$(request.resource.data.joinedWith)).data; }
+      function joining() {
+        return resource.data.members.size() == 1
+          && !(request.auth.uid in resource.data.members)
+          && request.resource.data.members == resource.data.members.concat([request.auth.uid])
+          && changed().hasOnly(['members', 'names', 'light', 'joinedWith'])
+          && request.resource.data.names.a == resource.data.names.a
+          && request.resource.data.light.a == resource.data.light.a
+          && invite().garden == gid
+          && invite().until > request.time;
+      }
+      function editing() {
+        return request.auth.uid in resource.data.members && changed().hasOnly(['names', 'light', 'char']);
+      }
+      allow get: if signedIn() && request.auth.uid in resource.data.members;
+      allow create: if signedIn() && request.resource.data.members == [request.auth.uid] && goodGarden(request.resource.data);
+      allow update: if signedIn() && goodGarden(request.resource.data) && (editing() || joining());
+
+      // totals only: a partner never sees which deeds were done on which day
+      match /tally/{uid} {
+        allow read: if member(gid);
+        allow create, update: if member(gid) && mine(uid)
+          && request.resource.data.keys().hasOnly(['water', 'quran', 'puasa', 'sedekah', 'zikir', 'days']);
+      }
+      match /reads/{id} {
+        allow read: if member(gid);
+        allow create: if member(gid) && writtenByMe()
+          && request.resource.data.from is int && request.resource.data.to is int
+          && request.resource.data.from >= 1 && request.resource.data.to <= 700;
+        allow delete: if member(gid) && wasMine();
+      }
+      match /notes/{id} {
+        allow read: if member(gid);
+        allow create: if member(gid) && writtenByMe() && short(request.resource.data.text, 90);
+        allow update: if member(gid) && !wasMine() && changed().hasOnly(['seen']);
+        allow delete: if member(gid) && wasMine();
+      }
+      match /letters/{id} {
+        allow read: if member(gid);
+        allow create: if member(gid) && writtenByMe() && goodLetter(request.resource.data);
+        allow update: if member(gid) && !wasMine() && changed().hasOnly(['seen']);
+        allow delete: if member(gid) && wasMine();
+        match /body/{part} {
+          allow get: if member(gid) && opened(get(/databases/$(database)/documents/gardens/$(gid)/letters/$(id)).data);
+          allow create: if member(gid) && goodBody(request.resource.data)
+            && getAfter(/databases/$(database)/documents/gardens/$(gid)/letters/$(id)).data.by == request.auth.uid;
+          allow delete: if member(gid)
+            && get(/databases/$(database)/documents/gardens/$(gid)/letters/$(id)).data.by == request.auth.uid;
+        }
+      }
+    }
+
+    // an invite is found only by its exact code, works once, and expires within 7 days
+    match /invites/{code} {
+      allow get: if signedIn() && resource.data.until > request.time;
+      allow create: if writtenByMe() && code.size() == 8 && member(request.resource.data.garden)
+        && garden(request.resource.data.garden).members.size() == 1
+        && request.resource.data.until <= request.time + duration.value(8, 'd');
+      allow delete: if signedIn() && wasMine();
+    }
+  }
+}
